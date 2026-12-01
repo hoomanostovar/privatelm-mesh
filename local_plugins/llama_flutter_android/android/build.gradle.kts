@@ -77,6 +77,9 @@ android {
                     "-DGGML_CPU_AARCH64=ON",
                     "-DGGML_OPENMP=OFF"
                 )
+                if (providers.gradleProperty("privatelmAndroidVulkan").orNull == "false") {
+                    arguments += "-DLLAMA_ANDROID_VULKAN=OFF"
+                }
             }
         }
     }
