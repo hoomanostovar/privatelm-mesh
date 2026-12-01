@@ -42,7 +42,7 @@ flutter build apk --release
 
 The APK is written to `build/app/outputs/flutter-apk/app-release.apk`. For a private test build without a release key, the Gradle configuration accepts `PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING=true`. A debug-signed APK needs the same signing key as an existing installation to update it in place.
 
-The Android Vulkan build needs host shader tools, which the Linux CI job installs. For a build without the llama.cpp Vulkan backend, set `ORG_GRADLE_PROJECT_privatelmAndroidVulkan=false` before building. ARM64 builds still include CPU inference and RPC in that configuration.
+The Android Vulkan build needs host shader tools, which the Linux CI job installs. For a build without the llama.cpp Vulkan backend, set `PRIVATELM_ANDROID_VULKAN=false` before building. ARM64 builds still include CPU inference and RPC in that configuration.
 
 ## Project notes
 
