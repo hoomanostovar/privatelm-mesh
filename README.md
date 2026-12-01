@@ -33,7 +33,14 @@ This stages the Flutter app and desktop engine together in `build/windows/x64/ru
 
 ### Android
 
-Install the Android SDK, NDK, and a JDK. Configure release signing using [android/key.properties.example](android/key.properties.example), then run:
+Install the Android SDK, NDK, and a JDK. Configure release signing using [android/key.properties.example](android/key.properties.example). The Android app also builds a Stable Diffusion plugin. If its native source directory is empty, fetch the revision used by CI before building:
+
+```powershell
+$sd = 'local_plugins/sd_flutter_android/android/src/main/cpp/stable-diffusion.cpp'
+git clone https://github.com/leejet/stable-diffusion.cpp.git $sd
+git -C $sd checkout 90e87bc846f17059771efb8aaa31e9ef0cab6f78
+git -C $sd submodule update --init --recursive
+```
 
 ```powershell
 flutter pub get
