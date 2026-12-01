@@ -55,6 +55,11 @@ class DesktopInferenceEngine {
 
   /// Find the built `llama-server` binary on disk.
   static String? findBinary() {
+    final override = Platform.environment['PRIVATELM_LLAMA_SERVER'];
+    if (override != null && override.trim().isNotEmpty) {
+      final file = File(override.trim());
+      return file.existsSync() ? file.absolute.path : null;
+    }
     final execDir = File(Platform.resolvedExecutable).parent.path;
     final exeName = Platform.isWindows ? 'llama-server.exe' : 'llama-server';
     final sep = Platform.pathSeparator;
@@ -167,16 +172,29 @@ class DesktopInferenceEngine {
     int timeoutSeconds = 60,
   }) async {
     final stderrLines = <String>[];
-
-    if (Platform.isWindows) {
+    final previousProcess = _serverProcess;
+    _serverProcess = null;
+    if (previousProcess != null) {
       try {
-        Process.runSync('taskkill', ['/F', '/IM', 'llama-server.exe', '/T']);
+        previousProcess.kill(ProcessSignal.sigterm);
+        await previousProcess.exitCode.timeout(const Duration(seconds: 2));
       } catch (_) {}
     }
     // Allow OS network stack to release port cleanly
     await Future.delayed(const Duration(milliseconds: 350));
 
     try {
+      // Avoid reading a healthy response from another application on our port.
+      try {
+        final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
+        await socket.close();
+      } on SocketException {
+        return (
+          success: false,
+          error: 'Local port $port is already in use. Close the other server and retry.',
+          exitCode: null,
+        );
+      }
       _serverProcess = await Process.start(
         binary,
         args,
@@ -259,11 +277,6 @@ class DesktopInferenceEngine {
     void Function(double)? onProgress,
   }) async {
     await unloadModel();
-    if (Platform.isWindows) {
-      try {
-        Process.runSync('taskkill', ['/F', '/IM', 'llama-server.exe', '/T']);
-      } catch (_) {}
-    }
     await Future.delayed(const Duration(milliseconds: 300));
 
     // Resolve model file path robustly
@@ -299,6 +312,12 @@ class DesktopInferenceEngine {
 
     var binary = findBinary();
     if (binary == null) {
+      if (Platform.environment['PRIVATELM_LLAMA_SERVER']?.trim().isNotEmpty ?? false) {
+        return LoadResult(
+          success: false,
+          message: 'PRIVATELM_LLAMA_SERVER does not point to an existing executable.',
+        );
+      }
       onProgress?.call(0.02);
       binary = await autoProvisionEngine(onProgress: onProgress);
       if (binary == null) {
@@ -354,6 +373,7 @@ class DesktopInferenceEngine {
     } catch (_) {}
 
     final verifiedRpcEndpoints = <String>[];
+    final unavailableRpcEndpoints = <String>[];
     if (rpcEndpoints != null && rpcEndpoints.isNotEmpty) {
       for (final ep in rpcEndpoints) {
         try {
@@ -369,9 +389,24 @@ class DesktopInferenceEngine {
           verifiedRpcEndpoints.add(ep);
           print('[DesktopEngine] RPC worker $ep is online and responsive.');
         } catch (_) {
-          print('[DesktopEngine] RPC worker $ep is unreachable; excluding to prevent crash.');
+          unavailableRpcEndpoints.add(ep);
+          print('[DesktopEngine] RPC worker $ep is unreachable.');
         }
       }
+    }
+    if (unavailableRpcEndpoints.isNotEmpty) {
+      await unloadModel();
+      return LoadResult(
+        success: false,
+        message: 'Mesh worker(s) are unreachable: ${unavailableRpcEndpoints.join(', ')}. Start every worker before loading the model.',
+      );
+    }
+    if (rpcEndpoints != null && rpcEndpoints.isNotEmpty && verifiedRpcEndpoints.isEmpty) {
+      await unloadModel();
+      return LoadResult(
+        success: false,
+        message: 'No remote mesh workers are available. The model was not started in standalone mode.',
+      );
     }
 
     var args = <String>[
@@ -380,7 +415,9 @@ class DesktopInferenceEngine {
       '--host', '127.0.0.1',
       '--ctx-size', '$contextSize',
       '--threads', '$effectiveThreads',
-      '--n-gpu-layers', '$effectiveGpuLayers',
+      if (verifiedRpcEndpoints.isEmpty) ...[
+        '--n-gpu-layers', '$effectiveGpuLayers',
+      ],
       '--batch-size', '$batchSize',
     ];
 
@@ -393,7 +430,9 @@ class DesktopInferenceEngine {
     }
 
     if (verifiedRpcEndpoints.isNotEmpty) {
-      args.addAll(['--rpc', verifiedRpcEndpoints.join(',')]);
+      // Leaving off the local layer limit lets llama.cpp fit layers to the
+      // memory exposed by the coordinator and the RPC devices.
+      args.addAll(['--rpc', verifiedRpcEndpoints.join(','), '--split-mode', 'layer']);
     }
 
     print('[DesktopEngine] Launching ($activeBackend): $binary ${args.join(' ')}');
@@ -404,29 +443,13 @@ class DesktopInferenceEngine {
       binary: binary,
       args: args,
       onProgress: onProgress,
+      timeoutSeconds: verifiedRpcEndpoints.isEmpty ? 60 : 300,
     );
 
-    // Phase 2: If crashed and had RPC endpoints, auto-retry standalone without RPC
-    if (!launchResult.success && verifiedRpcEndpoints.isNotEmpty) {
-      print('[DesktopEngine] RPC startup failed (${launchResult.error}). Retrying in standalone local mode...');
-      final noRpcArgs = List<String>.from(args);
-      final rpcIdx = noRpcArgs.indexOf('--rpc');
-      if (rpcIdx != -1) {
-        noRpcArgs.removeAt(rpcIdx);
-        if (rpcIdx < noRpcArgs.length) noRpcArgs.removeAt(rpcIdx);
-      }
-      launchResult = await _startProcessAndAwaitHealth(
-        binary: binary,
-        args: noRpcArgs,
-        onProgress: onProgress,
-      );
-      if (launchResult.success) {
-        args = noRpcArgs;
-      }
-    }
-
-    // Phase 3: If crashed and had GPU / flash attention, auto-retry in safe CPU mode
-    if (!launchResult.success && (effectiveGpuLayers > 0 || args.contains('--flash-attn'))) {
+    // Keep an explicit mesh load on the RPC path. Falling back to local CPU/GPU
+    // would silently stop using peers and can OOM on the coordinator.
+    if (!launchResult.success && verifiedRpcEndpoints.isEmpty &&
+        (effectiveGpuLayers > 0 || args.contains('--flash-attn'))) {
       print('[DesktopEngine] GPU startup failed (${launchResult.error}). Retrying in safe CPU mode...');
       final cpuArgs = List<String>.from(args);
       final faIdx = cpuArgs.indexOf('--flash-attn');
@@ -584,14 +607,10 @@ class DesktopInferenceEngine {
     if (p != null) {
       try {
         p.kill(ProcessSignal.sigterm);
+        await p.exitCode.timeout(const Duration(seconds: 2));
       } catch (_) {
         p.kill();
       }
-    }
-    if (Platform.isWindows) {
-      try {
-        Process.runSync('taskkill', ['/F', '/IM', 'llama-server.exe', '/T']);
-      } catch (_) {}
     }
   }
 }

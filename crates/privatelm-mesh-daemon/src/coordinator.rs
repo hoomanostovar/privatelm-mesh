@@ -42,7 +42,8 @@ pub struct ClusterPlan {
     pub total_model_mb: f64,
     pub total_layers: usize,
     pub allocations: Vec<NodeAllocation>,
-    pub expected_tokens_per_sec: f64,
+    /// Unknown until a real model run is benchmarked. Never present a guess as telemetry.
+    pub expected_tokens_per_sec: Option<f64>,
 }
 
 pub struct ClusterCoordinator;
@@ -59,6 +60,21 @@ impl ClusterCoordinator {
         model_size_mb: f64,
         total_layers: usize,
     ) -> Result<ClusterPlan, String> {
+        if !model_size_mb.is_finite() || model_size_mb <= 0.0 {
+            return Err("Model size must be a finite positive number of megabytes.".to_string());
+        }
+        if total_layers == 0 {
+            return Err("Model layer count must be greater than zero.".to_string());
+        }
+
+        nodes.retain(|n| {
+            n.capacity_mb.is_finite()
+                && n.capacity_mb > 0.0
+                && n.bandwidth_gbps.is_finite()
+                && n.bandwidth_gbps >= 0.0
+                && n.latency_ms.is_finite()
+                && n.latency_ms >= 0.0
+        });
         let needed_mb = model_size_mb * 1.12; // Weights + KV cache buffers
 
         // Filter out unreachable or severely lagged nodes (> 120ms ping)
@@ -158,7 +174,7 @@ impl ClusterCoordinator {
             total_model_mb: model_size_mb,
             total_layers,
             allocations,
-            expected_tokens_per_sec: 14.0, // Baseline estimate
+            expected_tokens_per_sec: None,
         };
 
         info!(

@@ -24,6 +24,7 @@ New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 if (-not (Test-Path (Join-Path $UpstreamSrc "CMakeLists.txt"))) {
     Write-Host "[+] Fetching full upstream llama.cpp..." -ForegroundColor Cyan
     git clone --depth 1 https://github.com/ggml-org/llama.cpp.git $UpstreamSrc
+    if ($LASTEXITCODE -ne 0) { throw "Could not fetch llama.cpp." }
 }
 $LlamaSrc = $UpstreamSrc
 
@@ -34,7 +35,9 @@ $CmakeArgs = @(
     "-DGGML_RPC=ON",
     "-DGGML_BUILD_EXAMPLES=OFF",
     "-DGGML_BUILD_TESTS=OFF",
-    "-DLLAMA_BUILD_EXAMPLES=ON",
+    "-DLLAMA_BUILD_EXAMPLES=OFF",
+    "-DLLAMA_BUILD_TESTS=OFF",
+    "-DLLAMA_BUILD_TOOLS=ON",
     "-DLLAMA_BUILD_SERVER=ON"
 )
 
@@ -50,21 +53,20 @@ if ($Cuda) {
 
 Write-Host "--> Running CMake Configuration..." -ForegroundColor Gray
 cmake @CmakeArgs
+if ($LASTEXITCODE -ne 0) { throw "llama.cpp configuration failed." }
 
-Write-Host "--> Building Targets llama-server and ggml-rpc-server..." -ForegroundColor Gray
-cmake --build $BuildDir --config $BuildType --target llama-server ggml-rpc-server -j $env:NUMBER_OF_PROCESSORS
+Write-Host "--> Building llama.cpp and RPC tools..." -ForegroundColor Gray
+# Visual Studio generators do not provide the Make/Ninja target named help.
+cmake --build $BuildDir --config $BuildType --parallel
+if ($LASTEXITCODE -ne 0) { throw "llama.cpp build failed." }
 
 # Copy output binaries and DLLs to bin/
 $ServerCandidates = @(
     (Join-Path $BuildDir "bin\$BuildType\llama-server.exe"),
     (Join-Path $BuildDir "bin\llama-server.exe")
 )
-foreach ($Cand in $ServerCandidates) {
-    if (Test-Path $Cand) {
-        Copy-Item $Cand -Destination (Join-Path $BinDir "llama-server.exe") -Force
-        break
-    }
-}
+$ServerExe = $ServerCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $ServerExe) { throw "llama-server.exe was not produced under $BuildDir\bin" }
 
 $Candidates = @(
     (Join-Path $BuildDir "bin\$BuildType\ggml-rpc-server.exe"),
@@ -82,6 +84,7 @@ foreach ($Candidate in $Candidates) {
 }
 
 if ($FoundExe) {
+    Copy-Item -LiteralPath $ServerExe -Destination (Join-Path $BinDir "llama-server.exe") -Force
     Copy-Item $FoundExe -Destination (Join-Path $BinDir "rpc-server.exe") -Force
     Copy-Item $FoundExe -Destination (Join-Path $BinDir "ggml-rpc-server.exe") -Force
     
@@ -102,7 +105,7 @@ if ($FoundExe) {
     
     Write-Host "[✓] Successfully built and installed: $BinDir\llama-server.exe and rpc-server.exe (with runtime DLLs)" -ForegroundColor Green
 } else {
-    Write-Warning "RPC server binary not found at standard build output paths. Check $($BuildDir)\bin"
+    throw "RPC server binary not found at standard build output paths under $BuildDir\bin"
 }
 
 

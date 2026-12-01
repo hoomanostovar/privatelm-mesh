@@ -232,9 +232,9 @@ class MeshDistributionService extends GetxService {
         final p2pUrl = json['p2p_url'] as String?;
         final sourceUrl = json['source_url'] as String?;
 
-        if (filename.isEmpty) {
+        if (!_isSafeModelFilename(filename)) {
           request.response.statusCode = HttpStatus.badRequest;
-          request.response.write(jsonEncode({'error': 'Missing filename'}));
+          request.response.write(jsonEncode({'error': 'Invalid or missing filename'}));
           await request.response.close();
           return;
         }
@@ -300,6 +300,12 @@ class MeshDistributionService extends GetxService {
     // Handle model file streaming: GET /models/{filename}
     if (request.method == 'GET' && path.startsWith('/models/')) {
       final filename = Uri.decodeComponent(path.substring('/models/'.length));
+      if (!_isSafeModelFilename(filename)) {
+        request.response.statusCode = HttpStatus.badRequest;
+        request.response.write('Invalid model filename');
+        await request.response.close();
+        return;
+      }
       final downloadService = Get.find<DownloadService>();
       final filePath = await downloadService.modelPath(filename);
       final file = File(filePath);
@@ -319,11 +325,36 @@ class MeshDistributionService extends GetxService {
       // Check for Range request
       final rangeHeader = request.headers.value('range');
       if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
-        final parts = rangeHeader.substring('bytes='.length).split('-');
-        final start = int.tryParse(parts[0]) ?? 0;
-        final end = parts.length > 1 && parts[1].isNotEmpty
-            ? int.tryParse(parts[1]) ?? (fileLength - 1)
-            : fileLength - 1;
+        final match = RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(rangeHeader);
+        if (match == null || fileLength == 0 || (match[1]!.isEmpty && match[2]!.isEmpty)) {
+          request.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+          request.response.headers.set('Content-Range', 'bytes */$fileLength');
+          await request.response.close();
+          return;
+        }
+        int start;
+        int end;
+        if (match[1]!.isEmpty) {
+          final suffixLength = int.tryParse(match[2]!);
+          if (suffixLength == null || suffixLength <= 0) {
+            request.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+            request.response.headers.set('Content-Range', 'bytes */$fileLength');
+            await request.response.close();
+            return;
+          }
+          start = (fileLength - suffixLength).clamp(0, fileLength).toInt();
+          end = fileLength - 1;
+        } else {
+          start = int.parse(match[1]!);
+          end = match[2]!.isEmpty ? fileLength - 1 : int.tryParse(match[2]!) ?? -1;
+        }
+        if (start >= fileLength || end < start) {
+          request.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+          request.response.headers.set('Content-Range', 'bytes */$fileLength');
+          await request.response.close();
+          return;
+        }
+        end = end.clamp(0, fileLength - 1).toInt();
 
         request.response.statusCode = HttpStatus.partialContent;
         request.response.headers.add('Content-Range', 'bytes $start-$end/$fileLength');
@@ -371,6 +402,9 @@ class MeshDistributionService extends GetxService {
     // Ensure local stream server is up
     if (_p2pServer == null) {
       await _startP2pStreamServer();
+    }
+    if (!isP2pServerRunning.value) {
+      throw StateError('The model transfer server could not bind to port $p2pStreamPort.');
     }
 
     // Determine our local IP and sender name to advertise to peers
@@ -446,8 +480,10 @@ class MeshDistributionService extends GetxService {
 
       if (response.statusCode == 200) {
         transfer.status = 'transferring';
-        transfer.progress = 0.10;
-        transfer.speedMBps = 65.0;
+        // The peer fetches directly from this node. Until its completion ACK,
+        // sender-side byte progress and throughput are unknown.
+        transfer.progress = 0.0;
+        transfer.speedMBps = 0.0;
         activeTransfers.refresh();
 
         showToast(
@@ -456,8 +492,6 @@ class MeshDistributionService extends GetxService {
           tone: ToastTone.info,
         );
 
-        // Simulate progress feedback while peer downloads; peer's /api/mesh/sync-ack will mark 'completed & loaded'
-        _simulateProgress(key);
       } else {
         transfer.status = 'failed';
         transfer.error = 'Peer HTTP ${response.statusCode}';
@@ -469,19 +503,6 @@ class MeshDistributionService extends GetxService {
       transfer.error = 'Can\'t reach peer push agent: $e';
       activeTransfers.refresh();
     }
-  }
-
-  void _simulateProgress(String key) {
-    Timer.periodic(const Duration(milliseconds: 600), (timer) {
-      final t = activeTransfers[key];
-      if (t == null || t.status != 'transferring') {
-        timer.cancel();
-        return;
-      }
-      t.progress = (t.progress + 0.10).clamp(0.0, 0.95);
-      t.speedMBps = 75.0 + (t.progress * 20.0);
-      activeTransfers.refresh();
-    });
   }
 
   /// Handles receiving a pushed model on this client:
@@ -652,6 +673,7 @@ class MeshDistributionService extends GetxService {
     String? sourceUrl,
     void Function(double progress, double speedMBps)? onProgress,
   }) async {
+    if (!_isSafeModelFilename(filename)) return false;
     final downloadService = Get.find<DownloadService>();
     final destPath = await downloadService.modelPath(filename);
 
@@ -683,8 +705,8 @@ class MeshDistributionService extends GetxService {
             if (elapsedMs - lastUpdateMs >= 180) {
               lastUpdateMs = elapsedMs;
               final frac = totalBytes > 0
-                  ? (receivedBytes / totalBytes).clamp(0.01, 0.99)
-                  : 0.5;
+                  ? (receivedBytes / totalBytes).clamp(0.0, 0.99)
+                  : 0.0;
               final mbps = elapsedMs > 0
                   ? (receivedBytes / (1024 * 1024)) / (elapsedMs / 1000.0)
                   : 0.0;
@@ -716,6 +738,13 @@ class MeshDistributionService extends GetxService {
       } catch (_) {}
     }
     return false;
+  }
+
+  bool _isSafeModelFilename(String filename) {
+    if (filename.isEmpty || filename == '.' || filename == '..') return false;
+    if (filename.contains('/') || filename.contains('\\') || filename.contains('\u0000')) return false;
+    if (filename.contains('"') || filename.codeUnits.any((unit) => unit < 32 || unit == 127)) return false;
+    return filename.trim() == filename;
   }
 
   /// Finds preferred local IP address to offer to peers.

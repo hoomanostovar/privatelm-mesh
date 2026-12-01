@@ -7,12 +7,13 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::info;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerStatus {
@@ -31,6 +32,7 @@ pub struct WorkerSupervisor {
     port: u16,
     threads: usize,
     backend: String,
+    executable: Option<PathBuf>,
     cache_dir: PathBuf,
     status: Arc<RwLock<WorkerStatus>>,
     running: Arc<AtomicBool>,
@@ -38,7 +40,7 @@ pub struct WorkerSupervisor {
 }
 
 impl WorkerSupervisor {
-    pub fn new(port: u16, threads: usize, backend: String, cache_dir: PathBuf) -> Self {
+    pub fn new(port: u16, threads: usize, backend: String, cache_dir: PathBuf, executable: Option<PathBuf>) -> Self {
         let (total_ram, free_ram) = Self::query_ram();
         let status = WorkerStatus {
             state: "stopped".to_string(),
@@ -56,6 +58,7 @@ impl WorkerSupervisor {
             port,
             threads,
             backend,
+            executable,
             cache_dir,
             status: Arc::new(RwLock::new(status)),
             running: Arc::new(AtomicBool::new(false)),
@@ -99,57 +102,80 @@ impl WorkerSupervisor {
             "Launching RPC worker node"
         );
 
-        // Attempt to launch ggml-rpc-server binary if found in PATH or adjacent directories
-        let binary_names = ["rpc-server", "ggml-rpc-server", "rpc-server.exe", "ggml-rpc-server.exe"];
-        let mut executable: Option<PathBuf> = None;
+        let bin = self.executable.clone().or_else(|| {
+            ["rpc-server", "rpc-server.exe", "ggml-rpc-server", "ggml-rpc-server.exe"]
+                .iter()
+                .find_map(|name| which::which(name).ok())
+        }).or_else(|| {
+            ["./bin/rpc-server", "./bin/rpc-server.exe", "../build/bin/rpc-server", "../build/bin/rpc-server.exe"]
+                .iter().map(PathBuf::from).find(|p| p.is_file())
+        });
+        let bin = match bin {
+            Some(path) => path,
+            None => {
+                let message = "ggml RPC server executable not found. Install rpc-server or pass --rpc-server <path>; worker was not started.";
+                let mut s = self.status.write().await;
+                s.state = "error".to_string();
+                s.last_error = Some(message.to_string());
+                anyhow::bail!(message);
+            }
+        };
 
-        for name in &binary_names {
-            if let Ok(path) = which::which(name) {
-                executable = Some(path);
+        info!(path = ?bin, "Starting ggml RPC worker process");
+        let mut child = Command::new(&bin);
+        child.arg("--host").arg("0.0.0.0")
+            .arg("--port").arg(self.port.to_string())
+            .arg("--threads").arg(self.threads.to_string())
+            .arg("--cache")
+            .env("LLAMA_CACHE", &self.cache_dir)
+            .stdout(Stdio::null()).stderr(Stdio::null());
+        let child = match child.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let message = format!("Failed to start ggml RPC server at {}: {error}", bin.display());
+                let mut s = self.status.write().await;
+                s.state = "error".to_string();
+                s.last_error = Some(message.clone());
+                anyhow::bail!(message);
+            }
+        };
+        *self.child_process.lock().await = Some(child);
+
+        let endpoint = format!("127.0.0.1:{}", self.port);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let exited = {
+                let mut guard = self.child_process.lock().await;
+                match guard.as_mut() {
+                    Some(process) => process.try_wait().context("Failed to inspect RPC worker process")?,
+                    None => anyhow::bail!("RPC worker process disappeared during startup"),
+                }
+            };
+            if let Some(exit) = exited {
+                self.child_process.lock().await.take();
+                let message = format!("ggml RPC server exited during startup with {exit}");
+                let mut s = self.status.write().await;
+                s.state = "error".to_string();
+                s.last_error = Some(message.clone());
+                anyhow::bail!(message);
+            }
+            if tokio::time::timeout(Duration::from_millis(250), tokio::net::TcpStream::connect(&endpoint)).await.is_ok_and(|r| r.is_ok()) {
                 break;
             }
-        }
-
-        // Also check relative build directories
-        if executable.is_none() {
-            let candidate_paths = [
-                PathBuf::from("./bin").join("rpc-server"),
-                PathBuf::from("./bin").join("rpc-server.exe"),
-                PathBuf::from("../build").join("rpc-server"),
-            ];
-            for p in &candidate_paths {
-                if p.exists() {
-                    executable = Some(p.clone());
-                    break;
-                }
+            if tokio::time::Instant::now() >= deadline {
+                if let Some(mut process) = self.child_process.lock().await.take() { let _ = process.kill().await; }
+                let message = format!("ggml RPC server did not listen on {endpoint} within 10 seconds");
+                let mut s = self.status.write().await;
+                s.state = "error".to_string();
+                s.last_error = Some(message.clone());
+                anyhow::bail!(message);
             }
-        }
-
-        if let Some(bin) = executable {
-            info!(path = ?bin, "Starting external ggml-rpc-server process");
-            let mut cmd = Command::new(&bin);
-            cmd.arg("-p")
-                .arg(self.port.to_string())
-                .arg("-t")
-                .arg(self.threads.to_string())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            let child = cmd.spawn().context("Failed to spawn rpc-server process")?;
-            let mut proc_guard = self.child_process.lock().await;
-            *proc_guard = Some(child);
-        } else {
-            warn!(
-                "No external rpc-server executable found in PATH. Ensure ggml-rpc-server binary is placed in ./bin or PATH."
-            );
         }
 
         self.running.store(true, Ordering::SeqCst);
-        {
-            let mut s = self.status.write().await;
-            s.state = "running".to_string();
-        }
-
+        let mut s = self.status.write().await;
+        s.state = "running".to_string();
+        s.last_error = None;
         Ok(())
     }
 
@@ -171,6 +197,20 @@ impl WorkerSupervisor {
     }
 
     pub async fn get_status(&self) -> WorkerStatus {
+        let exited = {
+            let mut guard = self.child_process.lock().await;
+            match guard.as_mut() {
+                Some(process) => process.try_wait().ok().flatten(),
+                None => None,
+            }
+        };
+        if let Some(exit) = exited {
+            self.running.store(false, Ordering::SeqCst);
+            self.child_process.lock().await.take();
+            let mut status = self.status.write().await;
+            status.state = "error".to_string();
+            status.last_error = Some(format!("ggml RPC server exited with {exit}"));
+        }
         let mut s = self.status.read().await.clone();
         let (_, free) = Self::query_ram();
         s.free_ram_mb = free;

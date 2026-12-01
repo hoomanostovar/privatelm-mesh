@@ -61,9 +61,13 @@ struct Args {
     #[arg(short, long)]
     name: Option<String>,
 
-    /// Cache directory for mapped model weights
+    /// Base directory for the llama.cpp RPC tensor cache
     #[arg(long, default_value = "./cluster_cache")]
     cache_dir: PathBuf,
+
+    /// Path to the llama.cpp rpc-server executable (auto-detected if omitted)
+    #[arg(long, env = "PRIVATELM_RPC_SERVER")]
+    rpc_server: Option<PathBuf>,
 
     /// Enable verbose debug logging
     #[arg(short, long)]
@@ -114,6 +118,7 @@ async fn main() -> Result<()> {
         args.threads,
         args.backend.clone(),
         args.cache_dir,
+        args.rpc_server,
     ));
 
     // Initialize mDNS Discovery

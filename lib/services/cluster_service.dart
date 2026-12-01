@@ -167,6 +167,34 @@ class ClusterService extends GetxService {
   final dedicatedWorkerOnly = false.obs;
 
   final found = <ClusterWorker>[].obs;
+  /// Remotes selected for the model currently being loaded. Excludes offline
+  /// and capacity-gated peers so llama-server receives only planned workers.
+  final activeWorkersForCurrentLoad = <ClusterWorker>[];
+  final workerReachability = <String, bool>{}.obs;
+  final checkingWorkers = false.obs;
+
+  static bool get _isDesktop =>
+      Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+
+  Future<void> checkWorkerConnections() async {
+    if (checkingWorkers.value) return;
+    checkingWorkers.value = true;
+    try {
+      final results = await Future.wait(workers.toList().map((worker) async {
+        var reachable = false;
+        try {
+          reachable = await LlamaCluster.probe(worker.endpoint)
+              .timeout(const Duration(seconds: 3));
+        } catch (_) {
+          // A failed probe means this endpoint cannot be used for a load.
+        }
+        return MapEntry(worker.endpoint, reachable);
+      }));
+      workerReachability.assignAll(Map.fromEntries(results));
+    } finally {
+      checkingWorkers.value = false;
+    }
+  }
   final isScanning = false.obs;
 
   /// Active scheduling strategy (Topology & Latency Optimized by default).
@@ -175,6 +203,7 @@ class ClusterService extends GetxService {
   /// This device's worker service.
   final worker = const ClusterWorkerStatus(state: 'stopped').obs;
   final _workerRequested = false.obs;
+  bool _startingWorker = false;
 
   /// The API server is running (other devices, e.g. a PC, use the model).
   final serving = false.obs;
@@ -320,16 +349,27 @@ class ClusterService extends GetxService {
   }
 
   Future<void> startWorker() async {
-    if (Platform.isAndroid) {
-      // Unrestricted battery keeps Android (Samsung especially) from moving
-      // the worker to slow cores once it gets busy.
-      final status = await LlamaCluster.workerStatus();
-      if (!status.batteryUnrestricted) await LlamaCluster.requestBatteryUnrestricted();
-    }
+    if (_startingWorker || worker.value.starting || worker.value.running) return;
+    _startingWorker = true;
     _workerRequested.value = true;
     worker.value = const ClusterWorkerStatus(state: 'starting');
-    await LlamaCluster.startWorker();
-    _watchWorker();
+    try {
+      if (Platform.isAndroid) {
+        // Keep Android from moving the worker to slow cores once it gets busy.
+        final status = await LlamaCluster.workerStatus();
+        if (!status.batteryUnrestricted) {
+          await LlamaCluster.requestBatteryUnrestricted();
+        }
+      }
+      await LlamaCluster.startWorker();
+      if (_isDesktop) await refreshWorkerStatus();
+      _watchWorker();
+    } catch (error) {
+      _workerRequested.value = false;
+      worker.value = ClusterWorkerStatus(state: 'error', error: error.toString());
+    } finally {
+      _startingWorker = false;
+    }
   }
 
   Future<void> stopWorker() async {
@@ -622,15 +662,19 @@ class ClusterService extends GetxService {
 
   /// Plans a GGUF load across heterogeneous nodes with transport awareness.
   Future<int> applyForNextLoad(String modelPath, {String? modelName}) async {
-    split.clear();
+    clearSplit();
     if (!isSupported) return 0;
     if (!enabled.value || workers.isEmpty) {
-      await LlamaCluster.clear();
+      if (!_isDesktop) await LlamaCluster.clear();
       return 0;
     }
 
     final offline = await relocateWorkers();
     final available = workers.where((w) => !offline.any((o) => o.endpoint == w.endpoint)).toList();
+    workerReachability.assignAll({
+      for (final worker in available) worker.endpoint: true,
+      for (final worker in offline) worker.endpoint: false,
+    });
     if (offline.isNotEmpty) {
       final names = offline.map((w) => w.model ?? w.name).join(', ');
       showToast('Mesh Cluster', 'Not reachable, loading without: $names');
@@ -641,7 +685,12 @@ class ClusterService extends GetxService {
     _localSpeed ??= await LlamaCluster.benchmark();
 
     // Coordinator node allocation
-    final localFreeMb = await LlamaCluster.localFreeRamMb() * 0.75;
+    final deviceInfo = Get.isRegistered<DeviceInfoService>()
+        ? Get.find<DeviceInfoService>()
+        : null;
+    final localFreeMb = _isDesktop && deviceInfo != null
+        ? deviceInfo.availableRamGB.value * 1024 * 0.75
+        : await LlamaCluster.localFreeRamMb() * 0.75;
     final master = ClusterNodeAllocation(
       worker: null,
       capacityMb: localFreeMb,
@@ -671,7 +720,7 @@ class ClusterService extends GetxService {
     }
 
     if (available.isEmpty) {
-      await LlamaCluster.clear();
+      if (!_isDesktop) await LlamaCluster.clear();
       return 0;
     }
 
@@ -694,6 +743,9 @@ class ClusterService extends GetxService {
     // so activation tensors cross the mobile/internet WAN link only ONCE per token!
     final orderedNodes = orderByLocalitySubClusters(nodes);
     final used = orderedNodes.where((p) => p.worker != null && p.assignedMb > 0).toList();
+    activeWorkersForCurrentLoad
+      ..clear()
+      ..addAll(used.map((allocation) => allocation.worker!));
 
     // Populate visual split presentation
     split.assignAll([
@@ -713,9 +765,12 @@ class ClusterService extends GetxService {
     ]);
 
     if (used.isEmpty) {
-      await LlamaCluster.clear();
+      if (!_isDesktop) await LlamaCluster.clear();
       return 0;
     }
+
+    // Desktop inference runs in llama-server and does not use native cluster state.
+    if (_isDesktop) return used.length;
 
     try {
       await LlamaCluster.setCluster(
@@ -847,8 +902,7 @@ class ClusterService extends GetxService {
   Future<void> refreshSplit(String modelPath) async {
     final buffers = await LlamaCluster.lastLoadBuffers();
     if (buffers.isEmpty && split.isNotEmpty) {
-      // On Desktop, llama-server runs in a separate process and applyForNextLoad
-      // already populated the exact split shares.
+      // The desktop server runs separately. Keep the planner's estimate.
       return;
     }
     final remote = <String, double>{};
@@ -1052,7 +1106,10 @@ class ClusterService extends GetxService {
     return slices;
   }
 
-  void clearSplit() => split.clear();
+  void clearSplit() {
+    split.clear();
+    activeWorkersForCurrentLoad.clear();
+  }
 
   static String _gb(double mb) => '${(mb / 1024).toStringAsFixed(1)} GB';
 }

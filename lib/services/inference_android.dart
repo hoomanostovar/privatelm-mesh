@@ -105,8 +105,10 @@ class InferenceEngine {
       List<String>? rpcEndpoints;
       if (Get.isRegistered<ClusterService>()) {
         final cluster = Get.find<ClusterService>();
-        if (cluster.enabled.value && cluster.workers.isNotEmpty) {
-          rpcEndpoints = cluster.workers.map((w) => w.endpoint).toList();
+        if (cluster.enabled.value && cluster.activeWorkersForCurrentLoad.isNotEmpty) {
+          rpcEndpoints = cluster.activeWorkersForCurrentLoad
+              .map((worker) => worker.endpoint)
+              .toList();
         }
       }
 

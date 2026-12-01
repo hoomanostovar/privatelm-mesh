@@ -139,10 +139,14 @@ impl DiscoveryManager {
                     }
                     ServiceEvent::ServiceRemoved(_service_type, fullname) => {
                         info!(fullname = fullname, "Worker removed from LAN");
+                        let instance = fullname.split('.').next().unwrap_or(&fullname);
+                        let id_prefix = instance.strip_prefix("PrivateLM-");
                         workers_store
                             .write()
                             .await
-                            .retain(|_, v| !fullname.contains(&v.name));
+                            .retain(|_, worker| {
+                                id_prefix.map_or(true, |prefix| !worker.id.starts_with(prefix))
+                            });
                     }
                     _ => {}
                 }

@@ -31,6 +31,7 @@ class InferenceService extends GetxService {
   final contextTokensUsed = 0.obs;
   final contextTokensTotal = 0.obs;
   final modelLoadProgress = 0.0.obs;
+  final modelLoadError = ''.obs;
   final generationSource = ''.obs;
   final streamingText = ''.obs;
   final gpuName = ''.obs;
@@ -110,6 +111,7 @@ class InferenceService extends GetxService {
       await _hive.setSetting(AppConstants.keyGgufGpuPending, false);
 
       await unloadModel();
+      modelLoadError.value = '';
       isLoadingModel.value = true;
       loadingModelName.value = modelName ?? modelPath.split('/').last;
       modelLoadProgress.value = 0.0;
@@ -143,6 +145,10 @@ class InferenceService extends GetxService {
               .applyForNextLoad(modelPath, modelName: modelName);
         } catch (e) {
           print('[Inference] Cluster check: $e');
+          final cluster = Get.find<ClusterService>();
+          if (cluster.enabled.value && cluster.workers.isNotEmpty) {
+            rethrow;
+          }
         }
       }
 
@@ -164,6 +170,10 @@ class InferenceService extends GetxService {
       );
 
       if (!result.success) {
+        modelLoadError.value = result.message;
+        if (Get.isRegistered<ClusterService>()) {
+          Get.find<ClusterService>().clearSplit();
+        }
         isModelLoaded.value = false;
         isLoadingModel.value = false;
         loadingModelName.value = '';
@@ -223,6 +233,10 @@ class InferenceService extends GetxService {
       }
       return result.message;
     } catch (e) {
+      modelLoadError.value = e.toString();
+      if (Get.isRegistered<ClusterService>()) {
+        Get.find<ClusterService>().clearSplit();
+      }
       isModelLoaded.value = false;
       isLoadingModel.value = false;
       loadingModelName.value = '';

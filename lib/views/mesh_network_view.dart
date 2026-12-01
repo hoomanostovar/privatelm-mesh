@@ -56,13 +56,16 @@ class _MeshNetworkViewState extends State<MeshNetworkView>
   MeshSubTab _currentTab = MeshSubTab.nodes;
   final Set<String> _selectedNodesForDistribution = <String>{};
   String? _selectedModelForDistribution;
+  final inference = Get.find<InferenceService>();
 
   @override
   void initState() {
     super.initState();
     cluster.refreshWorkerStatus();
     cluster.refreshWifiAddress();
-    if (cluster.role == ClusterRole.master) cluster.relocateWorkers();
+    if (cluster.role == ClusterRole.master) {
+      unawaited(cluster.checkWorkerConnections());
+    }
 
     final loaded = Get.find<InferenceService>().loadedModelName.value;
     if (loaded.isNotEmpty) {
@@ -282,7 +285,9 @@ class _MeshNetworkViewState extends State<MeshNetworkView>
           const SizedBox(height: 12),
         ],
 
-        // Sci-Fi Game HUD Mesh Memory & Model Allocation Visualizer
+        _buildInferenceOverview(context),
+        const SizedBox(height: 12),
+
         MeshAllocationVisualizer(
           cluster: cluster,
           discovery: mesh,
@@ -305,8 +310,7 @@ class _MeshNetworkViewState extends State<MeshNetworkView>
 
         Row(
           children: [
-            Text('Discovered Mesh Devices ($totalNodes)', style: t.label),
-            const Spacer(),
+            Expanded(child: Text('Devices ($totalNodes)', style: t.label)),
             InkWell(
               borderRadius: BorderRadius.circular(8),
               onTap: () {
@@ -371,7 +375,8 @@ class _MeshNetworkViewState extends State<MeshNetworkView>
             dev?.recommendedBackend.displayName ?? 'Auto',
             if ((dev?.gpuVramGB.value ?? 0) > 0)
               '${dev!.gpuVramGB.value.toStringAsFixed(1)} GB VRAM',
-            '${(dev?.availableRamGB.value ?? 4.0).toStringAsFixed(1)} GB free RAM',
+              if (dev != null)
+                '${dev!.availableRamGB.value.toStringAsFixed(1)} GB free RAM',
           ].join(' · '),
           transportType: 'Local Bus',
           latencyMs: 0.01,
@@ -403,6 +408,8 @@ class _MeshNetworkViewState extends State<MeshNetworkView>
               peer.isOffline ? 'Last IP: ${peer.host}' : peer.endpoint,
               peer.deviceType,
               peer.hardwareBackend,
+              if (cluster.workerReachability[peer.endpoint] == true) 'RPC reachable',
+              if (cluster.workerReachability[peer.endpoint] == false) 'RPC unreachable',
               if (peer.gpuVramGB > 0) '${peer.gpuVramGB.toStringAsFixed(1)} GB VRAM',
               '${peer.freeRamGB.toStringAsFixed(1)} GB RAM',
             ].join(' · '),
@@ -421,7 +428,7 @@ class _MeshNetworkViewState extends State<MeshNetworkView>
                 : (telemetry.nodeTelemetryMap[peer.id]?.tokensPerSecond ?? 0.0),
             wattage: peer.isOffline
                 ? 0.0
-                : (telemetry.nodeTelemetryMap[peer.id]?.wattage ?? 18.0),
+                : (telemetry.nodeTelemetryMap[peer.id]?.wattage ?? 0.0),
             status: peer.isOffline
                 ? 'offline'
                 : (telemetry.nodeTelemetryMap[peer.id]?.status ?? 'ready'),
@@ -429,6 +436,151 @@ class _MeshNetworkViewState extends State<MeshNetworkView>
           ),
         ],
       ],
+    );
+  }
+
+  Widget _buildInferenceOverview(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final t = AppTokens.of(context);
+    final loading = inference.isLoadingModel.value;
+    final loaded = inference.isModelLoaded.value;
+    final modelName = loading
+        ? inference.loadingModelName.value
+        : inference.loadedModelName.value;
+    final workers = cluster.workers;
+    final reachable = workers.where(
+      (worker) => cluster.workerReachability[worker.endpoint] == true,
+    ).length;
+    final checked = workers.where(
+      (worker) => cluster.workerReachability.containsKey(worker.endpoint),
+    ).length;
+    final checking = cluster.checkingWorkers.value;
+    final planned = cluster.split.toList();
+    final loadError = inference.modelLoadError.value;
+    final placementColors = [t.accent, colors.tertiary, colors.secondary, t.green, t.orange];
+
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color.alphaBlend(t.accent.withValues(alpha: .10), t.surface), t.surface],
+        ),
+        border: Border.all(color: t.hairline),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.layers_rounded, color: t.accent),
+              const SizedBox(width: 10),
+              Expanded(child: Text('Serial inference', style: theme.textTheme.titleMedium)),
+              Tooltip(
+                message: 'Check RPC connections',
+                child: IconButton(
+                  onPressed: checking || workers.isEmpty
+                      ? null
+                      : cluster.checkWorkerConnections,
+                  icon: checking
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            modelName.isEmpty ? 'No model loaded' : modelName,
+            style: theme.textTheme.titleLarge,
+          ),
+          const SizedBox(height: 5),
+          Text(
+            loading
+                ? 'Loading model'
+                : loaded
+                    ? (planned.any((share) => !share.isThisPhone)
+                        ? 'Mesh server ready'
+                        : 'Running on this device')
+                    : workers.isEmpty
+                        ? 'Pair a worker to share model layers.'
+                        : 'Load a GGUF model from Models to start.',
+            style: theme.textTheme.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
+          ),
+          if (workers.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 12,
+              runSpacing: 6,
+              children: [
+                if (reachable > 0) Text('$reachable reachable', style: t.caption.copyWith(color: t.green)),
+                if (checked > reachable)
+                  Text('${checked - reachable} unreachable', style: t.caption.copyWith(color: colors.error)),
+                if (checked < workers.length)
+                  Text('${workers.length - checked} unchecked', style: t.caption),
+              ],
+            ),
+          ],
+          if (loading) ...[
+            const SizedBox(height: 12),
+            LinearProgressIndicator(borderRadius: BorderRadius.circular(6)),
+          ],
+          if (!loading && !loaded && loadError.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              leading: Icon(Icons.error_outline, color: colors.error),
+              title: const Text('Model load failed'),
+              expandedCrossAxisAlignment: CrossAxisAlignment.start,
+              children: [SelectableText(loadError, style: theme.textTheme.bodySmall)],
+            ),
+          ],
+          if (planned.any((share) => !share.isThisPhone)) ...[
+            const SizedBox(height: 14),
+            Text('Placement estimate', style: theme.textTheme.labelMedium),
+            const SizedBox(height: 8),
+            ExcludeSemantics(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Row(
+                  children: [
+                    for (final (index, share) in planned.indexed)
+                      Expanded(
+                        flex: share.mb.round().clamp(1, 1000000).toInt(),
+                        child: Container(
+                          height: 8,
+                          color: placementColors[index % placementColors.length],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final (index, share) in planned.indexed)
+                  Chip(
+                    avatar: Icon(
+                      share.isThisPhone ? Icons.computer_rounded : Icons.hub_outlined,
+                      size: 16,
+                      color: placementColors[index % placementColors.length],
+                    ),
+                    label: Text('${share.name} · ${(share.mb / 1024).toStringAsFixed(1)} GiB'),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -616,10 +768,18 @@ class _MeshNetworkViewState extends State<MeshNetworkView>
                           ? (role == ClusterRole.master
                               ? 'Unified Mesh Active: Local RPC daemon sharing on ${cluster.wifiAddress.value ?? "0.0.0.0"}:50052 + Coordinating ${cluster.workers.length} peer(s)'
                               : 'Passive Worker RPC active on ${cluster.wifiAddress.value ?? "0.0.0.0"}:50052')
-                          : 'Starting local RPC mesh daemon on port 50052...',
+                          : cluster.worker.value.starting
+                              ? 'Starting local worker…'
+                              : cluster.worker.value.error ?? 'Local worker is offline',
                       style: t.caption.copyWith(fontWeight: FontWeight.w600),
                     ),
                   ),
+                  if (!cluster.worker.value.running && !cluster.worker.value.starting)
+                    IconButton(
+                      tooltip: 'Retry local worker',
+                      onPressed: cluster.startWorker,
+                      icon: const Icon(Icons.refresh_rounded),
+                    ),
                   if (role == ClusterRole.worker)
                     PillButton(
                       label: 'Exit Worker',

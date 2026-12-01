@@ -1,4 +1,5 @@
-import 'dart:io' show Directory, File, InternetAddress, Platform, Process, ServerSocket, Socket;
+import 'dart:async';
+import 'dart:io' show Directory, File, Platform, Process, Socket;
 import 'package:flutter/services.dart';
 
 /// A phone running as a cluster worker, found on the local network, scanned
@@ -148,10 +149,14 @@ class LlamaCluster {
   static const _channel = MethodChannel('llama_flutter_android/cluster');
   static const defaultPort = 50052;
   static Process? _desktopWorkerProcess;
-  static ServerSocket? _desktopFallbackSocket;
   static bool _desktopWorkerRunning = false;
+  static String? _desktopWorkerError;
 
   static String? _findDesktopRpcBinary() {
+    final override = Platform.environment['PRIVATELM_RPC_SERVER']?.trim();
+    if (override != null && override.isNotEmpty) {
+      return File(override).existsSync() ? override : null;
+    }
     final sep = Platform.pathSeparator;
     final execDir = File(Platform.resolvedExecutable).parent.path;
     final names = Platform.isWindows
@@ -179,26 +184,45 @@ class LlamaCluster {
     } on MissingPluginException {
       await stopWorker();
       final bin = _findDesktopRpcBinary();
-      if (bin != null) {
-        try {
-          _desktopWorkerProcess = await Process.start(
-            bin,
-            ['-H', '0.0.0.0', '-p', '$port'],
-            workingDirectory: File(bin).parent.path,
-          );
-          _desktopWorkerRunning = true;
-          return;
-        } catch (_) {}
+      if (bin == null) {
+        _desktopWorkerError = 'rpc-server is missing. Build or install the desktop engine.';
+        return;
       }
-      // Fallback TCP listener on port 50052 so worker probes succeed on desktop
       try {
-        _desktopFallbackSocket = await ServerSocket.bind(
-          InternetAddress.anyIPv4,
-          port,
-          shared: true,
+        final endpoint = '127.0.0.1:$port';
+        if (await probe(endpoint)) {
+          _desktopWorkerError = 'Port $port is already in use.';
+          return;
+        }
+        final process = await Process.start(
+          File(bin).absolute.path,
+          ['-H', '0.0.0.0', '-p', '$port', if (threads != null) ...['-t', '$threads']],
+          workingDirectory: File(bin).absolute.parent.path,
         );
-        _desktopWorkerRunning = true;
-      } catch (_) {}
+        _desktopWorkerProcess = process;
+        unawaited(process.stdout.drain<void>());
+        unawaited(process.stderr.drain<void>());
+        unawaited(process.exitCode.then((code) {
+          if (_desktopWorkerProcess != process) return;
+          _desktopWorkerProcess = null;
+          _desktopWorkerRunning = false;
+          _desktopWorkerError = 'rpc-server exited with code $code.';
+        }));
+        for (var attempt = 0; attempt < 20; attempt++) {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          if (_desktopWorkerProcess != process) return;
+          final listening = await probe(endpoint);
+          if (_desktopWorkerProcess != process) return;
+          if (listening) {
+            _desktopWorkerRunning = true;
+            return;
+          }
+        }
+        await stopWorker();
+        _desktopWorkerError = 'rpc-server did not open port $port.';
+      } catch (error) {
+        _desktopWorkerError = 'Could not start rpc-server: $error';
+      }
     }
   }
 
@@ -206,11 +230,11 @@ class LlamaCluster {
     try {
       await _channel.invokeMethod('stopWorker');
     } on MissingPluginException {
-      _desktopWorkerProcess?.kill();
+      final process = _desktopWorkerProcess;
       _desktopWorkerProcess = null;
-      await _desktopFallbackSocket?.close();
-      _desktopFallbackSocket = null;
       _desktopWorkerRunning = false;
+      _desktopWorkerError = null;
+      process?.kill();
     }
   }
 
@@ -230,9 +254,12 @@ class LlamaCluster {
       );
     } on MissingPluginException {
       return ClusterWorkerStatus(
-        state: _desktopWorkerRunning ? 'running' : 'stopped',
-        ramMb: 8192,
-        bandwidth: 35.0,
+        state: _desktopWorkerRunning
+            ? 'running'
+            : _desktopWorkerProcess != null
+                ? 'starting'
+                : _desktopWorkerError != null ? 'error' : 'stopped',
+        error: _desktopWorkerError,
         batteryUnrestricted: true,
         id: Platform.localHostname,
       );
